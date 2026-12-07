@@ -97,9 +97,10 @@ def save_result(out, v, raw, details):
     return receipt
 
 
-def fetch_captions(v):
+def fetch_captions(v, *, proxy=None, english_only=False):
     import requests
     from youtube_transcript_api import NoTranscriptFound, YouTubeTranscriptApi
+    from youtube_transcript_api.proxies import GenericProxyConfig
 
     class TimedSession(requests.Session):
         def request(self, *args, **kwargs):
@@ -108,14 +109,21 @@ def fetch_captions(v):
 
     with TimedSession() as session:
         session.trust_env = False
-        available = YouTubeTranscriptApi(http_client=session).list(v)
-        try:
-            track = available.find_transcript(["en"])
-        except NoTranscriptFound:
-            alternative = list(available)
-            if not alternative:
-                raise
-            track = alternative[0]
+        config = GenericProxyConfig(http_url=proxy, https_url=proxy) if proxy else None
+        available = YouTubeTranscriptApi(http_client=session, proxy_config=config).list(v)
+        if english_only:
+            english = [t for t in available if re.fullmatch(r"en(?:-[a-z0-9]+)*", t.language_code.casefold())]
+            if not english:
+                raise ValueError("No native English caption track is listed")
+            track = min(english, key=lambda t: (t.is_generated, t.language_code.casefold() != "en"))
+        else:
+            try:
+                track = available.find_transcript(["en"])
+            except NoTranscriptFound:
+                alternative = list(available)
+                if not alternative:
+                    raise
+                track = alternative[0]
         result = track.fetch()
         return result.to_raw_data(), {"source": "youtube_captions", "language": result.language_code, "auto_generated_by_youtube": result.is_generated}
 
@@ -162,8 +170,10 @@ def main(argv=None):
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--audio-fallback", action="store_true", help="Use local faster-whisper if native captions are unavailable; disclose local_asr in receipt")
     p.add_argument("--audio-only", action="store_true", help="Skip YouTube's subtitle API and generate a local transcript")
+    p.add_argument("--english-first", action="store_true", help="Refresh the public proxy list, then try native English captions for every new video before any optional audio fallback")
+    p.add_argument("--fresh-proxy-attempts", type=int, default=4, help="Maximum fresh public proxies tried per video in English-first mode")
     p.add_argument("--browser-captions", action="store_true", help="Read native captions from YouTube's public transcript panel in isolated Chrome")
-    p.add_argument("--caption-proxy", action="append", default=[], help="Explicit unauthenticated proxy for Chrome (repeat to try several); never switches to the direct route")
+    p.add_argument("--caption-proxy", action="append", default=[], help="Explicit unauthenticated proxy (repeatable); English-first mode also tries the refreshed list and direct routes")
     p.add_argument("--chrome-path", help="Optional Chrome executable for --browser-captions")
     p.add_argument("--browser-timeout", type=int, default=28, help="Maximum seconds waiting for the transcript panel, per route")
     p.add_argument("--model", default="small", help="Pre-cached faster-whisper model or local path")
@@ -174,14 +184,16 @@ def main(argv=None):
     p.add_argument("--download-timeout", type=int, default=150)
     p.add_argument("--yt-dlp", help="Optional explicit yt-dlp executable path")
     a = p.parse_args(argv)
-    if a.browser_captions and a.audio_only:
-        p.error("--browser-captions and --audio-only are mutually exclusive")
-    if (a.caption_proxy or a.chrome_path) and not a.browser_captions:
-        p.error("--caption-proxy and --chrome-path require --browser-captions")
+    if (a.browser_captions or a.english_first) and a.audio_only:
+        p.error("--audio-only cannot be combined with a caption-first mode")
+    if (a.caption_proxy and not (a.browser_captions or a.english_first)) or (a.chrome_path and not a.browser_captions):
+        p.error("--caption-proxy requires a browser or English-first mode; --chrome-path requires --browser-captions")
+    if not 1 <= a.fresh_proxy_attempts <= 20:
+        p.error("--fresh-proxy-attempts must be between 1 and 20")
     if a.browser_timeout <= 0:
         p.error("--browser-timeout must be positive")
     caption_fetch = fetch_captions
-    if a.browser_captions:
+    if a.browser_captions and not a.english_first:
         import ytbsd_browser
         try:
             proxies = list(dict.fromkeys(ytbsd_browser.normalize_proxy(x) for x in a.caption_proxy)) or [None]
@@ -211,10 +223,66 @@ def main(argv=None):
         p.error("Provide IDs/URLs or --input")
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=True)
+    refresh = None
+    english_routes = None
+    if a.english_first:
+        from ytbsd_proxies import SOURCE, fetch_public_proxies
+        from ytbsd_browser import fetch as browser_panels, normalize_proxy
+        from collections import deque
+
+        try:
+            trusted = list(dict.fromkeys(normalize_proxy(x) for x in a.caption_proxy))
+        except ValueError as exc:
+            p.error(str(exc))
+        try:
+            fresh = [f"http://{x}" for x in fetch_public_proxies()]
+            refresh = {"source": SOURCE, "fresh_candidates": len(fresh)}
+        except (ValueError, OSError) as exc:
+            fresh = []
+            refresh = {"source": SOURCE, "fresh_candidates": 0, "error": type(exc).__name__}
+        print(f"English caption proxy refresh: {json.dumps(refresh)}", flush=True)
+        public = deque(x for x in fresh if x not in trusted)
+
+        def fetch_english(v):
+            seen = []
+            paths = [("configured_proxy", x) for x in trusted]
+            public_paths = list(public)[:a.fresh_proxy_attempts]
+            paths += [("fresh_public_proxy", x) for x in public_paths]
+            paths += [("direct_api", None)]
+            for label, proxy in paths:
+                try:
+                    raw, details = fetch_captions(v, proxy=proxy, english_only=True)
+                    details = {**details, "route": label}
+                    raw = clean_segments(raw)
+                except Exception as exc:
+                    kind = type(exc).__name__
+                    seen.append({"route": label, "status": "failed", "error": kind})
+                    if label == "fresh_public_proxy" and proxy is not None:
+                        public.remove(proxy)
+                        if kind not in CIRCUIT_ERRORS | {"ProxyError", "SSLError", "ConnectTimeout", "ConnectionError"}:
+                            public.append(proxy)
+                    continue
+                seen.append({"route": label, "status": "saved"})
+                return (raw, details), seen
+            if a.browser_captions:
+                for proxy in [*trusted, None]:
+                    label = "configured_browser_proxy" if proxy else "direct_browser_panel"
+                    try:
+                        raw, details = browser_panels(v, a.out, a.chrome_path, proxy, a.browser_timeout, english_only=True)
+                        raw = clean_segments(raw)
+                    except Exception as exc:
+                        seen.append({"route": label, "status": "failed", "error": type(exc).__name__, "reason": str(exc)[:200] if proxy is None else "Configured proxy did not return verified native English captions"})
+                        continue
+                    seen.append({"route": label, "status": "saved"})
+                    return (raw, details), seen
+            return None, seen
+        english_routes = fetch_english
     asr = LocalASR(a) if a.audio_fallback or a.audio_only else None
     circuit_open = a.audio_only
     attempts = 0
     report = {"queued": len(ids), "existing": 0, "attempted": 0, "new": 0, "failed": 0, "pending": 0, "sources": {}}
+    if refresh is not None:
+        report["proxy_refresh"] = refresh
     for v in ids:
         old = read_verified(a.out / v, v)
         if old:
@@ -228,9 +296,16 @@ def main(argv=None):
         attempts += 1
         report["attempted"] += 1
         caption_error = None
+        caption_attempts = []
         try:
             pair = None
-            if not circuit_open:
+            if english_routes is not None:
+                pair, caption_attempts = english_routes(v)
+                if pair is None:
+                    caption_error = "No usable English captions after trying the configured routes"
+                    if asr is not None:
+                        print(f"{v}: English caption attempts failed; trying original audio", flush=True)
+            elif not circuit_open:
                 try:
                     segments, details = caption_fetch(v)
                     pair = (clean_segments(segments), details)
@@ -246,6 +321,8 @@ def main(argv=None):
             raw, details = pair
             if caption_error:
                 details["caption_error"] = caption_error
+            if caption_attempts:
+                details = {**details, "english_caption_attempts": caption_attempts}
             receipt = save_result(a.out, v, raw, details)
             report["new"] += 1
             report["sources"][receipt["source"]] = report["sources"].get(receipt["source"], 0) + 1
@@ -254,6 +331,8 @@ def main(argv=None):
         except Exception as exc:
             report["failed"] += 1
             event = {"video_id": v, "status": "failed", "error": f"{type(exc).__name__}: {exc}", "caption_error": caption_error}
+            if caption_attempts:
+                event["english_caption_attempts"] = caption_attempts
             print(f'{v}: {event["error"]}', file=sys.stderr, flush=True)
         with (a.out / "attempts.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps(event, ensure_ascii=False) + "\n")

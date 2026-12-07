@@ -139,7 +139,7 @@ def _click(dev, selector, require):
     return True
 
 
-def fetch(v, work_dir, explicit=None, proxy=None, timeout=28):
+def fetch(v, work_dir, explicit=None, proxy=None, timeout=28, *, english_only=False):
     if not re.fullmatch(r'[A-Za-z0-9_-]{11}', v):
         raise ValueError('Invalid YouTube video ID')
     open_loopback = build_opener(ProxyHandler({}))
@@ -199,10 +199,25 @@ def fetch(v, work_dir, explicit=None, proxy=None, timeout=28):
             time.sleep(.35)
             second = read_rows() or snap
             rows = second if len(second['rows']) >= len(snap['rows']) else snap
+            language = {}
+            if english_only:
+                # The panel can omit a language label. Only accept that case if
+                # the exact video's player advertises one caption track, in English.
+                tracks = dev.eval('''(() => {
+                  const player=document.querySelector('#movie_player');
+                  const data=player?.getPlayerResponse?.() || window.ytInitialPlayerResponse;
+                  return {id:data?.videoDetails?.videoId,
+                    languages:data?.captions?.playerCaptionsTracklistRenderer?.captionTracks?.map(x=>x.languageCode)||[]};
+                })()''') or {}
+                codes = tracks.get('languages', [])
+                if tracks.get('id') != v or len(codes) != 1 or not isinstance(codes[0], str) or not re.fullmatch(r'en(?:-[a-z0-9]+)*', codes[0].casefold()):
+                    raise PanelError('Cannot verify the panel is on a single native English track')
+                language = {'language': codes[0], 'language_evidence': 'sole caption track advertised for exact video'}
             return panel_segments(rows['rows'], rows.get('duration')), {
                 'source': 'youtube_captions', 'backend': 'youtube_public_transcript_panel',
                 'timing': 'YouTube displayed start times (whole seconds); cue ends inferred',
                 'route': 'configured_proxy' if route else 'direct_chrome',
+                **language,
             }
         finally:
             if dev:

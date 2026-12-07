@@ -5,12 +5,14 @@ Bulk subtitle downloader for YouTube videos, playlists, and channels. The intera
 ## Batch on Windows
 
 ```bat
-ytbsd-batch.bat --input videos.txt --out "F:\Music Research\transcripts" --browser-captions
+ytbsd-batch.bat --input videos.txt --out "F:\Music Research\transcripts" --english-first --browser-captions
 ```
 
 `videos.txt` takes one video ID or HTTPS watch/short link per line. Blank lines and `#` comments are ignored. You can also pass video IDs on the command line. The Windows wrapper uses uv and Python 3.12, including a PyAV version compatible with the audio decoder. Audio fallback uses `yt-dlp` via uvx, Node.js, FFmpeg for container fixups, and a locally cached faster-whisper `small` model. Use `--model PATH` to point to another installed CTranslate2 model. It runs on CPU by default and does not take over an existing GPU workflow.
 
-`--browser-captions` uses an isolated headless Chrome profile, reads the public Show transcript panel, and closes Chrome afterward. It does not sign in or use your existing Chrome profile. For a proxy you operate or trust, add `--caption-proxy http://host:port`; repeat the flag to specify alternate routes. Without the flag, Chrome connects directly. With the flag, caption requests do not fall back to a direct connection. Don't combine this with `--audio-fallback` if all traffic must go through your proxies: the optional yt-dlp audio fallback is separate and does not inherit these Chrome proxy flags.
+`--english-first` refreshes the public HTTPS-capable proxy candidates on every run without modifying `proxies.txt`. It tries configured proxies, a bounded number of fresh public candidates, and the direct caption API for each new video. It accepts actual English caption tracks, including regional English. Adding `--browser-captions` enables a second native route; the browser accepts a transcript only if the exact video's only advertised track is English. Add `--audio-fallback` only if you also want locally generated transcripts for individual caption failures. Each receipt records the ordered English-caption attempts; a blocked direct API on one video never skips the checks on another.
+
+`--browser-captions` uses an isolated headless Chrome profile, reads the public Show transcript panel, and closes Chrome afterward. It does not sign in or use your existing Chrome profile. For a proxy you operate or trust, add `--caption-proxy http://host:port`; repeat the flag to specify alternate routes. In browser-only mode with explicit proxies, Chrome does not switch to a direct connection. English-first mode intentionally includes direct routes. The optional yt-dlp audio fallback is separate and does not inherit the caption proxy flags.
 
 Native panel transcripts preserve the caption text and displayed start timestamps. SRT end timestamps are inferred, not exact cue timings. Some videos may not expose public captions or the current panel layout; errors are recorded and not counted as downloads. Keep generated and native outputs in separate directories if you want to re-fetch videos already transcribed locally.
 

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import ytbsd_batch as y
 import ytbsd_browser as browser
+import ytbsd_proxies as proxies
 
 
 class IpBlocked(Exception):
@@ -13,6 +14,42 @@ class IpBlocked(Exception):
 
 
 class BatchContract(unittest.TestCase):
+    def test_public_proxy_feed_formats_and_deduplication(self):
+        raw = [
+            ['8.8.8.8:3128', 'HTTP', 'US', 'US', 'elite', 'Yes', 'now'],
+            ['8.8.8.8', '3128', 'US', 'US', 'elite', 'yes', 'yes', 'now'],
+            ['1.1.1.1:1080', 'SOCKS5', 'US', 'US', 'elite', 'Yes', 'now'],
+            ['10.0.0.2:8080', 'HTTP', 'US', 'US', 'elite', 'Yes', 'now'],
+            ['9.9.9.9:80', 'HTTP', 'US', 'US', 'elite', 'No', 'now'],
+            ['9.9.9.9:8080', 'HTTP', 'US', 'US', 'elite', 'Yes', 'now'],
+        ]
+        page = '<table>' + ''.join('<tr>' + ''.join(f'<td>{x}</td>' for x in row) + '</tr>' for row in raw) + '</table>'
+        self.assertEqual(proxies.parse_public_proxies(page), ['8.8.8.8:3128', '9.9.9.9:8080'])
+
+    def test_english_first_refreshes_and_never_falls_back_on_valid_captions(self):
+        data = [{'text': 'speech in the tutorial', 'start': 2, 'duration': 3}]
+        first, second = 'EBuB6G9ik1A', 'UF5l0dyIQlY'
+        with tempfile.TemporaryDirectory() as d:
+            def download(v, *, proxy, english_only):
+                self.assertTrue(english_only)
+                if proxy or v == second:
+                    raise IpBlocked()
+                return data, {'source': 'youtube_captions', 'language': 'en-GB'}
+            with patch.object(proxies, 'fetch_public_proxies', return_value=['8.8.8.8:3128']) as refresh, patch.object(y, 'fetch_captions', side_effect=download) as captions, patch.object(y, 'LocalASR') as asr:
+                asr.return_value.return_value = data, {'source': 'local_asr', 'language': 'en'}
+                args = [first, second, '--english-first', '--audio-fallback', '--delay', '0', '--out', d]
+                self.assertEqual(y.main(args), 0)
+                self.assertEqual(y.main(args), 0)
+                self.assertEqual(refresh.call_count, 2)
+                self.assertEqual([call.args[0] for call in captions.call_args_list], [first, first, second])
+                asr.return_value.assert_called_once_with(second, Path(d).resolve())
+            native, fallback = (y.read_verified(Path(d) / v, v) for v in (first, second))
+            assert native is not None and fallback is not None
+            self.assertEqual(native['source'], 'youtube_captions')
+            self.assertEqual(native['english_caption_attempts'][-1]['status'], 'saved')
+            self.assertEqual(fallback['source'], 'local_asr')
+            self.assertTrue(all(a['status'] == 'failed' for a in fallback['english_caption_attempts']))
+
     def test_browser_route_rotates_only_explicit_proxies(self):
         with tempfile.TemporaryDirectory() as d:
             prepared = ([{"text": "caption", "start": 1, "duration": 2}], {"source": "youtube_captions"})
