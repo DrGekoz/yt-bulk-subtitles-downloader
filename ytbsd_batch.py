@@ -141,7 +141,10 @@ class LocalASR:
             self.model = WhisperModel(self.args.model, device="cpu", compute_type="int8", cpu_threads=self.args.cpu_threads, local_files_only=True)
         with TemporaryDirectory(prefix=".ytbsd-audio-", dir=out) as raw:
             tmp = Path(raw)
-            command = self.downloader + ["--ignore-config", "--js-runtimes", "node", "--socket-timeout", "10", "--retries", "1", "--fragment-retries", "1", "--no-playlist", "--quiet", "--no-progress", "--no-warnings", "--no-simulate", "-f", "worstaudio[acodec!=none]/bestaudio[acodec!=none]", "-o", str(tmp / "%(id)s.audio.%(ext)s"), f"https://www.youtube.com/watch?v={v}"]
+            # yt-dlp marks explicitly original YouTube audio with language_preference=10.
+            # Plain worstaudio can select an automatic dub on multilingual videos.
+            audio_format = "worstaudio[acodec!=none][language_preference>=10]/worstaudio[acodec!=none]/bestaudio[acodec!=none]"
+            command = self.downloader + ["--ignore-config", "--js-runtimes", "node", "--socket-timeout", "10", "--retries", "1", "--fragment-retries", "1", "--no-playlist", "--quiet", "--no-progress", "--no-warnings", "--no-simulate", "-f", audio_format, "-o", str(tmp / "%(id)s.audio.%(ext)s"), f"https://www.youtube.com/watch?v={v}"]
             done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=self.args.download_timeout)
             media = [p for p in tmp.glob(f"{v}.audio.*") if p.is_file() and p.stat().st_size and not p.name.endswith((".part", ".ytdl"))]
             if done.returncode or len(media) != 1:
