@@ -15,6 +15,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
+# The batch command bypasses interactive UI dependencies and proxy setup.
+if __name__ == "__main__" and sys.argv[1:2] == ["batch"]:
+    from ytbsd_batch import main as batch_main
+
+    raise SystemExit(batch_main(sys.argv[2:]))
+
 # Platform-specific keyboard input
 if sys.platform == "win32":
     import msvcrt
